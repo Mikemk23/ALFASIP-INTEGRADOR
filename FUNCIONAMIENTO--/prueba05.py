@@ -1,0 +1,221 @@
+import threading
+import tkinter as tk
+import time
+import requests
+from scapy.all import sniff, conf
+from datetime import datetime
+
+conf.L3socket
+
+paquetes = []
+filtro_activo = ""
+dns_resoluciones = {}
+captura_pausada = False
+
+# --------------------------- PROCESAMIENTO ---------------------------
+def procesar_paquete(pkt):
+    global captura_pausada
+    if captura_pausada:
+        return
+
+    if pkt.haslayer("IP"):
+        ip_origen = pkt["IP"].src
+        ip_destino = pkt["IP"].dst
+        protocolo = "IP"
+        descripcion = "Tráfico desconocido"
+        detalle = ""
+        destino_mostrado = ip_destino
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        # DNS
+        if pkt.haslayer("UDP") and (pkt["UDP"].sport == 53 or pkt["UDP"].dport == 53):
+            protocolo = "DNS"
+            if pkt.haslayer("DNS") and pkt["DNS"].qd is not None:
+                nombre = pkt["DNS"].qd.qname.decode(errors="ignore")
+                descripcion = f"🔍 Consulta DNS a {nombre}"
+                destino_mostrado = nombre
+                detalle = f"{ip_origen} → Servidor DNS"
+                if pkt.haslayer("DNS") and pkt["DNS"].an is not None:
+                    for i in range(pkt["DNS"].ancount):
+                        r = pkt["DNS"].an[i]
+                        if r.type == 1:
+                            dns_resoluciones[r.rdata] = nombre
+
+        # HTTP
+        elif pkt.haslayer("TCP") and (pkt["TCP"].dport == 80 or pkt["TCP"].sport == 80):
+            protocolo = "HTTP"
+            payload = bytes(pkt["TCP"].payload)
+            try:
+                contenido = payload.decode("utf-8", errors="ignore")
+                if "Host:" in contenido:
+                    host_line = [line for line in contenido.split("\r\n") if "Host:" in line]
+                    if host_line:
+                        host = host_line[0].split("Host:")[1].strip()
+                        descripcion = f"🌐 Navega a {host}"
+                        destino_mostrado = host
+            except Exception:
+                descripcion = "🌐 Tráfico HTTP"
+            detalle = f"{ip_origen}:{pkt['TCP'].sport} → {ip_destino}:{pkt['TCP'].dport}"
+
+        # HTTPS (con intento de extraer SNI)
+        elif pkt.haslayer("TCP") and (pkt["TCP"].dport == 443 or pkt["TCP"].sport == 443):
+            protocolo = "HTTPS"
+            dominio = dns_resoluciones.get(ip_destino, None)
+
+            if not dominio:
+                try:
+                    payload = bytes(pkt["TCP"].payload)
+                    if payload.startswith(b'\x16\x03'):  # handshake TLS
+                        sni_offset = payload.find(b'\x00\x00')
+                        if sni_offset != -1:
+                            posible_sni = payload[sni_offset + 2:]
+                            if b'\x00' in posible_sni:
+                                sni = posible_sni.split(b'\x00')[0]
+                                dominio = sni.decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+
+            if dominio:
+                descripcion = f"🔐 HTTPS con {dominio}"
+                destino_mostrado = dominio
+            else:
+                descripcion = "🔐 Navegación segura (dominio no visible)"
+            detalle = f"{ip_origen}:{pkt['TCP'].sport} → {ip_destino}:{pkt['TCP'].dport}"
+
+        # TCP/UDP genérico
+        elif pkt.haslayer("TCP") or pkt.haslayer("UDP"):
+            l4 = pkt["TCP"] if pkt.haslayer("TCP") else pkt["UDP"]
+            protocolo = "TCP" if pkt.haslayer("TCP") else "UDP"
+            detalle = f"{ip_origen}:{l4.sport} → {ip_destino}:{l4.dport}"
+            descripcion = f"📩 Comunicación {protocolo}"
+
+        # ICMP
+        elif pkt.haslayer("ICMP"):
+            protocolo = "ICMP"
+            tipo = pkt["ICMP"].type
+            icmp_desc = {
+                8: "📶 Ping (solicitud)",
+                0: "📶 Ping (respuesta)",
+                3: "⛔ Destino inaccesible",
+                11: "🕓 TTL excedido"
+            }.get(tipo, f"ICMP tipo {tipo}")
+            descripcion = icmp_desc
+            detalle = f"{ip_origen} → {ip_destino}"
+
+        resumen = f"""
+───────────────
+🕒 Fecha/Hora: {timestamp}
+📡 Protocolo:  {protocolo}
+📥 Origen:     {ip_origen}
+📤 Destino:    {destino_mostrado}
+🌐 Conexión:   {detalle}
+📘 Acción:     {descripcion}
+───────────────
+"""
+        # Enviar a API
+        datos_para_api = {
+            "timestamp": timestamp,
+            "protocolo": protocolo,
+            "origen": ip_origen,
+            "destino": destino_mostrado,
+            "conexion": detalle,
+            "descripcion": descripcion
+        }
+        try:
+            requests.post("http://localhost:5000/api/paquete", json=datos_para_api, timeout=1)
+        except requests.exceptions.RequestException:
+            texto.insert(tk.END, "[!] No se pudo conectar a la API\n")
+    else:
+        resumen = "[❗] Paquete sin IP, ignorado."
+
+    paquetes.append(resumen.strip())
+    texto.insert(tk.END, resumen + "\n")
+    texto.see(tk.END)
+    time.sleep(0.5)
+
+# --------------------------- FUNCIONES ---------------------------
+def construir_filtro(red, puertos, protocolos):
+    partes = []
+    if red:
+        partes.append(f"net {red}")
+    if puertos:
+        puertos_lista = [p.strip() for p in puertos.split(",") if p.strip().isdigit()]
+        if puertos_lista:
+            ports_expr = " or ".join(f"port {p}" for p in puertos_lista)
+            partes.append(f"({ports_expr})")
+    if protocolos:
+        protos_lista = [proto.strip().lower() for proto in protocolos.split(",") if proto.strip()]
+        if protos_lista:
+            protos_expr = " or ".join(protos_lista)
+            partes.append(f"({protos_expr})")
+    return " and ".join(partes) if partes else "ip"
+
+def iniciar_sniffing_con_filtro():
+    global filtro_activo
+    try:
+        sniff(prn=procesar_paquete, store=False, filter=filtro_activo)
+    except Exception as e:
+        paquetes.append(f"❌ Error en captura: {str(e)}")
+        texto.insert(tk.END, f"❌ Error en captura: {str(e)}\n")
+        texto.see(tk.END)
+
+def iniciar_captura():
+    global filtro_activo, captura_pausada
+    captura_pausada = False
+    red = entrada_red.get().strip()
+    puertos = entrada_puertos.get().strip()
+    protocolos = entrada_protocolos.get().strip()
+    filtro_activo = construir_filtro(red, puertos, protocolos)
+    paquetes.clear()
+    texto.delete(1.0, tk.END)
+    texto.insert(tk.END, f"🔍 Capturando con filtro: {filtro_activo}\n")
+    hilo = threading.Thread(target=iniciar_sniffing_con_filtro, daemon=True)
+    hilo.start()
+
+def pausar_captura():
+    global captura_pausada
+    captura_pausada = not captura_pausada
+    boton_pausar.config(text="Reanudar" if captura_pausada else "Pausar")
+
+def actualizar_interfaz():
+    ventana.after(1000, actualizar_interfaz)
+
+# --------------------------- INTERFAZ ---------------------------
+ventana = tk.Tk()
+ventana.title("Monitor de Tráfico con Filtros Avanzados")
+ventana.geometry("780x500")
+
+frame_filtros = tk.Frame(ventana)
+frame_filtros.pack(pady=5)
+
+tk.Label(frame_filtros, text="Red (IP/Subred):").grid(row=0, column=0)
+entrada_red = tk.Entry(frame_filtros, width=18)
+entrada_red.grid(row=0, column=1, padx=5)
+
+tk.Label(frame_filtros, text="Puertos (coma):").grid(row=0, column=2)
+entrada_puertos = tk.Entry(frame_filtros, width=15)
+entrada_puertos.grid(row=0, column=3, padx=5)
+
+tk.Label(frame_filtros, text="Protocolos (coma):").grid(row=0, column=4)
+entrada_protocolos = tk.Entry(frame_filtros, width=15)
+entrada_protocolos.grid(row=0, column=5, padx=5)
+
+boton_iniciar = tk.Button(frame_filtros, text="Iniciar Captura", command=iniciar_captura)
+boton_iniciar.grid(row=0, column=6, padx=10)
+
+boton_pausar = tk.Button(frame_filtros, text="Pausar", command=pausar_captura)
+boton_pausar.grid(row=0, column=7, padx=10)
+
+texto_frame = tk.Frame(ventana)
+texto_frame.pack(expand=True, fill=tk.BOTH, padx=10, pady=5)
+
+scrollbar = tk.Scrollbar(texto_frame)
+scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+texto = tk.Text(texto_frame, wrap=tk.WORD, bg="black", fg="white", font=("Consolas", 10), yscrollcommand=scrollbar.set)
+texto.pack(side=tk.LEFT, expand=True, fill=tk.BOTH)
+
+scrollbar.config(command=texto.yview)
+
+actualizar_interfaz()
+ventana.mainloop()

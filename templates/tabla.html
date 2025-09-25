@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>📊 Paquetes Capturados</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-dark text-light">
+<div class="container mt-4">
+    <h2 class="mb-4">📡 Últimos Paquetes Capturados</h2>
+    <a href="/" class="btn btn-primary mb-3">🔄 Actualizar</a>
+    <div class="table-responsive">
+        <table class="table table-striped table-bordered table-dark">
+            <thead class="table-light text-dark">
+                <tr>
+                    <th>ID</th>
+                    <th>Fecha/Hora</th>
+                    <th>Protocolo</th>
+                    <th>Origen</th>
+                    <th>Destino</th>
+                    <th>Conexión</th>
+                    <th>Descripción</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for pkt in paquetes %}
+                <tr>
+                    <td>{{ pkt.id }}</td>
+                    <td>{{ pkt.timestamp }}</td>
+                    <td>{{ pkt.protocolo }}</td>
+                    <td>{{ pkt.origen }}</td>
+                    <td>{{ pkt.destino }}</td>
+                    <td>{{ pkt.conexion }}</td>
+                    <td>{{ pkt.descripcion }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+</body>
+</html>
